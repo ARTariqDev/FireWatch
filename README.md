@@ -1,9 +1,18 @@
 # MODIS & VIIRS Fire Watch Platform
 
-A 3D Mapbox geospatial platform and Next.js application that reconciles NASA FIRMS **MODIS (`~1 km`)** and **VIIRS (`~375 m`)** active fire detections into a **Two-Pipe Architecture**:
+## Project Overview
 
-- **Pipe A — 3-Pillar Single Source of Truth (SSOT) Harmonization (`SSOT · HARMONIZED`)**: Reconciles operational lifecycle asymmetry (`2000–2026`), optical lens & elliptical `GIFOV` geometry (`scan × track`, `375 m` vs. `1 km`, MODIS bow-tie distortion), non-additive FRP reconciliation, 3-regime temporal ($\Delta t$) deduplication, overpass-aware MODIS false-alarm gating, `LOO-CV` statistical calibration, and an interactive **`14D DAILY SSOT` + `2001–2026 MONTH×YEAR`** Fire Activity Calendar with CSV exports.
-- **Pipe B — Isolated 14-Day Fire Tracking, VIIRS ML Prediction & `t0` Hindcasts**: Preserves three independent 14-day tracker runs (`SSOT · HARMONIZED`, `VIIRS · ML`, `MODIS`), Pakistan-calibrated VIIRS Hazard (`0–100`) and spread models (Models 1–3), and on-map **`t0` Past-Fire Hindcast Validation (Initial Pass vs. Actual vs. Model Predicted Spread)**.
+An end-to-end wildfire harmonization, forecasting, and early-warning system comprising four core components:
+
+1. **Harmonization Paper & Methodology ([`harmonization.md`](harmonization.md))**: Formalizes the physics- and statistics-driven **Single Source of Truth (SSOT)** logic reconciling NASA FIRMS **MODIS (`~1 km`, 2000–present)** and **VIIRS (`~375 m`, 2012–present)** detections across operational lifecycle asymmetry, elliptical `GIFOV` (`scan × track`) geometry, bow-tie distortion, non-additive FRP ratios, and orbital time delays (Δt).
+2. **Web-Based 3D Geospatial Dashboard**: A Next.js and Mapbox GL platform applying the harmonized SSOT dataset (`SSOT · HARMONIZED`), real-time active/past fire inspection, `14D DAILY SSOT` + `2001–2026 MONTH×YEAR` Fire Activity Calendars, on-map `t0` hindcasts, and provenance-stamped CSV exports.
+3. **Scikit-Learn ML Forecasting Pipeline ([`models_explained.md`](models_explained.md))**: Connected to our dashboard and harmonized detection streams to compute composite **`0–100` Hazard Ratings** alongside calibrated 12–24 hour **Persistence**, **Spread/Expansion Probability**, and **Additional Area Envelope** forecasts.
+4. **Low-Cost Hardware Alerting Solution**: A cost-effective physical edge/field alerting unit that interfaces directly with our platform APIs and ML hazard/spread models to warn nearby authorities and first responders immediately when high-risk or expanding hazardous fires are predicted.
+
+Its software pipeline operates through a **Two-Pipe Architecture**:
+
+- **Pipe A — 3-Pillar Single Source of Truth (SSOT) Harmonization (`SSOT · HARMONIZED`)**: Reconciles operational lifecycle asymmetry (`2000–2026`), optical lens & elliptical `GIFOV` geometry (`scan × track`, `375 m` vs. `1 km`, MODIS bow-tie distortion), non-additive FRP reconciliation, 3-regime temporal (Δt) deduplication, overpass-aware MODIS false-alarm gating, `LOO-CV` statistical calibration, and an interactive **`14D DAILY SSOT` + `2001–2026 MONTH×YEAR`** Fire Activity Calendar with CSV exports.
+- **Pipe B — Isolated 14-Day Fire Tracking, VIIRS ML Prediction & `t0` Hindcasts**: Preserves three independent 14-day tracker runs (`SSOT · HARMONIZED`, `VIIRS · ML`, `MODIS`), Pakistan-calibrated VIIRS Hazard (`0–100`) and scikit-learn spread models (Models 1–3), and on-map **`t0` Past-Fire Hindcast Validation (Initial Pass vs. Actual vs. Model Predicted Spread)**.
 
 ---
 
@@ -72,7 +81,7 @@ Country Mask & Dataset Reference Anchor (lib/hotspots.js)
 | :--- | :--- | :--- |
 | **FIRMS Ingestion** | [`lib/firms.js`](lib/firms.js) | Chunked 14-day FIRMS CSV retrieval, deterministic `thinToGrid`, `itemAcquiredMs` UTC normalization, and `scan` × `track` footprint extraction (`[8, 9]` / `[7, 8]`) |
 | **Pipeline Orchestrator** | [`lib/hotspots.js`](lib/hotspots.js) | `getCountryHotspots`, `referenceEndMs` anchoring, three-tab tracking, `buildCombinedHarmonizedPoints` (14-element tuple with `meta` at index `13`), per-fire `.ssot` provenance, and `points` / `points14d` packaging |
-| **SSOT Physical Fusion** | [`lib/harmonization.js`](lib/harmonization.js) | `isInsideGifovEllipse` (`scan × track` containment), `harmonizeHotspotsWithDiagnostics` (3-regime $\Delta t$ reconciliation, overpass-aware MODIS false-alarm demotion, non-additive `frpRatio`), `localSolarHour`, and `classifyOverpassFamily` |
+| **SSOT Physical Fusion** | [`lib/harmonization.js`](lib/harmonization.js) | `isInsideGifovEllipse` (`scan × track` containment), `harmonizeHotspotsWithDiagnostics` (3-regime Δt reconciliation, overpass-aware MODIS false-alarm demotion, non-additive `frpRatio`), `localSolarHour`, and `classifyOverpassFamily` |
 | **SSOT Statistical Engine** | [`lib/statistical-harmonization.js`](lib/statistical-harmonization.js) | Cross-sensor filtering, `hotspot-cell-day` (`0.009°` & `0.25°`) aggregation with `ssotFrpSum`, transfer calibration + `LOO-CV`, `buildMonthlyClimatologySeries` (`2001–2026` Month × Year + `isObservedFirms` live cells), and 95% Wilson CIs |
 | **Pipe B ML & Hindcasts** | [`lib/fire-models.js`](lib/fire-models.js) | `/track_fires`, `/predict_all`, `/predict_event`, `/calculate_hazard`, `filterRecent12Hours`, `buildHindcastSnapshot`, and `attachViirsModelsToCombined` |
 | **Client Filter Engine** | [`lib/hotspot-data.js`](lib/hotspot-data.js) | `pointMatchesTierFilter` across all 5 filter steps, 6h/12h orbital pass slicing, and `classifyHotspots` (`filterWindow` state emission) |
@@ -111,7 +120,7 @@ Our Pipe A SSOT engine resolves all three physics asymmetries:
 3. **Non-Additive FRP Reconciliation**: Overlapping sensors measure radiative power across different background apertures; SSOT never adds co-located MODIS + VIIRS FRP together. It reports VIIRS/canonical `ssotFrpSum` alongside the diagnostic ratio **`frpRatio = FRP_M / Σ FRP_V`**.
 4. **Footprint Halo Rendering (`layers.js`)**: Tier 3 MODIS Gap-Fill nodes keep their true `footprintKm` and render with an amber halo (`hotspots-modis-footprint`) scaled by footprint width rather than masquerading as crisp `375 m` detections.
 
-### Pillar 3 — Time Delays ($\Delta t$) & Overpass-Aware False-Alarm Gating
+### Pillar 3 — Time Delays (Δt) & Overpass-Aware False-Alarm Gating
 
 Implemented in `harmonizeHotspotsWithDiagnostics` ([`lib/harmonization.js`](lib/harmonization.js)):
 
@@ -162,5 +171,5 @@ Implemented in [`app/components/globe/FireActivityCalendar.jsx`](app/components/
 
 ## Additional Documentation
 
-- [`harmonization.md`](harmonization.md) — Full 3-Pillar SSOT specification, `GIFOV` math, 3-regime $\Delta t$ reconciliation, and Pipe A / Pipe B separation design.
+- [`harmonization.md`](harmonization.md) — Full 3-Pillar SSOT specification, `GIFOV` math, 3-regime Δt reconciliation, and Pipe A / Pipe B separation design.
 - [`models_explained.md`](models_explained.md) — Model training methodology, validation metrics, and backend JSON/GeoJSON schemas.
