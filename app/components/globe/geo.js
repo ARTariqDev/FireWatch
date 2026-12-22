@@ -7,7 +7,7 @@ export const DEFAULT_COUNTRY = {
   center: { lng: 69.35, lat: 30.38 },
 };
 
-const PERMISSION_WAIT_MS = 20000;
+const PERMISSION_WAIT_MS = 4500;
 
 export const hasMapboxToken = () => Boolean(MAPBOX_TOKEN?.startsWith("pk."));
 
@@ -24,7 +24,7 @@ export function locateUser() {
     navigator.geolocation.getCurrentPosition(
       ({ coords }) => finish({ lng: coords.longitude, lat: coords.latitude }),
       () => finish(null),
-      { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 },
+      { enableHighAccuracy: false, timeout: 4000, maximumAge: 600000 },
     );
   });
 }
@@ -57,12 +57,18 @@ export async function fetchCountryHotspots(iso3, signal, refresh = false, option
   const params = new URLSearchParams({ country: iso3 });
   if (options.date) params.set("date", options.date);
   if (options.dayRange) params.set("dayRange", String(options.dayRange));
+  if (options.stage) params.set("stage", options.stage);
   const response = await fetch(`/api/hotspots?${params.toString()}`, {
     signal,
     method: refresh ? "POST" : "GET",
   });
   if (!response.ok) throw new Error(`Hotspot request failed (${response.status})`);
   return response.json();
+}
+
+// Fire-and-forget ping to wake the Azure Container App while the user is still on the landing hero.
+export function warmBackend(signal) {
+  return fetch("/api/warm?ping=1", { signal }).catch(() => null);
 }
 
 // Interpolates along the shortest arc so the camera never spins the long way round.

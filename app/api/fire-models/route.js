@@ -1,4 +1,9 @@
-import { calculateHazardForFire, predictSingleFireEvent } from "@/lib/fire-models";
+import {
+  buildHindcastSnapshot,
+  calculateHazardForFire,
+  predictSingleFireEvent,
+} from "@/lib/fire-models";
+import { getSpatialContextForCountry } from "@/lib/hotspots";
 
 export async function POST(request) {
   let payload;
@@ -9,8 +14,11 @@ export async function POST(request) {
   }
 
   const {
+    country: rawCountry,
+    date,
+    dayRange,
     fire_event: fireEvent,
-    context_detections: contextDetections = [],
+    context_detections: providedContext = [],
     include_hazard: includeHazard = true,
     include_prediction: includePrediction = false,
     use_hindcast_snapshot: useHindcastSnapshot = false,
@@ -21,10 +29,32 @@ export async function POST(request) {
     return Response.json({ error: "fire_event with fire summary is required" }, { status: 400 });
   }
 
-  const predictionTarget =
-    (useHindcastSnapshot || fireEvent.is_past) && fireEvent.hindcast?.earlyFireEvent?.fire
-      ? fireEvent.hindcast.earlyFireEvent
-      : fireEvent;
+  const iso3 =
+    typeof rawCountry === "string" && /^[A-Z]{3}$/i.test(rawCountry.trim())
+      ? rawCountry.trim().toUpperCase()
+      : null;
+
+  let predictionTarget = fireEvent;
+  if (useHindcastSnapshot || fireEvent.is_past) {
+    if (fireEvent.hindcast?.earlyFireEvent?.fire) {
+      predictionTarget = fireEvent.hindcast.earlyFireEvent;
+    } else {
+      const rebuilt = buildHindcastSnapshot(fireEvent, { includeEarlyEvent: true });
+      if (rebuilt?.earlyFireEvent?.fire) {
+        predictionTarget = rebuilt.earlyFireEvent;
+      }
+    }
+  }
+
+  // Build <=10km spatially-filtered 14-day context_detections on the server when not provided
+  // so single-fire /predict_event matches /predict_all accuracy (full 14d age_nearby_h & 7d density).
+  let contextDetections = Array.isArray(providedContext) ? providedContext : [];
+  if (includePrediction && !contextDetections.length && iso3) {
+    contextDetections = await getSpatialContextForCountry(iso3, predictionTarget, {
+      date: date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined,
+      dayRange: dayRange ? Number(dayRange) : undefined,
+    }).catch(() => []);
+  }
 
   try {
     const [hazard, predictionGeoJson] = await Promise.all([

@@ -7,7 +7,14 @@ import { pointMatchesTierFilter } from "@/lib/hotspot-data";
 import GlobeReadout from "./globe/GlobeReadout";
 import GlobeStage from "./globe/GlobeStage";
 import OnMapFireHud from "./globe/OnMapFireHud";
-import { DEFAULT_COUNTRY, fetchCountryBounds, fetchCountryHotspots, locateUser, resolveCountry } from "./globe/geo";
+import {
+  DEFAULT_COUNTRY,
+  fetchCountryBounds,
+  fetchCountryHotspots,
+  locateUser,
+  resolveCountry,
+  warmBackend,
+} from "./globe/geo";
 import HeroBackdrop from "./hero/HeroBackdrop";
 import HeroCopy from "./hero/HeroCopy";
 import HeroFooter from "./hero/HeroFooter";
@@ -139,11 +146,15 @@ function findMatchingFireEvent(events, input) {
   return null;
 }
 
+const PREFETCH_TTL_MS = 5 * 60 * 1000;
+
 // phase: orbit -> locating -> flying -> country -> returning -> orbit
 function Hero() {
   const globeRef = useRef(null);
   const slotRef = useRef(null);
   const requestRef = useRef(null);
+  const pakPrefetchRef = useRef({ promise: null, data: null, fetchedAt: 0 });
+  const selectedCoordRef = useRef(null);
   const [phase, setPhase] = useState("orbit");
   const [feed, setFeed] = useState({ status: "preview" });
   const [country, setCountry] = useState(null);
@@ -154,17 +165,117 @@ function Hero() {
   const [selectedFireId, setSelectedFireId] = useState(null);
   const [hoveredHit, setHoveredHit] = useState(null);
   const [onDemandCache, setOnDemandCache] = useState({});
+  const [inspectedStackIds, setInspectedStackIds] = useState([]);
   const [filterWindow, setFilterWindow] = useState(null);
   const [fireListScope, setFireListScope] = useState("recent"); // "recent" | "past"
   const [selectedDay, setSelectedDay] = useState(null);
 
-  // Warm the sidebar chunk shortly after load so it appears instantly on click.
+  // Warm the sidebar chunk, wake Azure (/health), and prefetch PAK Stage 1 hotspots while idle on landing.
   useEffect(() => {
-    const timer = setTimeout(loadSidebar, 2500);
-    return () => clearTimeout(timer);
+    const sidebarTimer = setTimeout(loadSidebar, 2500);
+    const prefetchController = new AbortController();
+    const prefetchTimer = setTimeout(() => {
+      warmBackend(prefetchController.signal);
+      const cache = pakPrefetchRef.current;
+      if (!cache.promise && (!cache.data || Date.now() - cache.fetchedAt > PREFETCH_TTL_MS)) {
+        const promise = fetchCountryHotspots(
+          DEFAULT_COUNTRY.iso3,
+          prefetchController.signal,
+          false,
+          { stage: "fast" },
+        )
+          .then((data) => {
+            if (!prefetchController.signal.aborted && data) {
+              pakPrefetchRef.current = { promise: null, data, fetchedAt: Date.now() };
+            }
+            return data;
+          })
+          .catch(() => {
+            if (pakPrefetchRef.current.promise === promise) {
+              pakPrefetchRef.current.promise = null;
+            }
+            return null;
+          });
+        pakPrefetchRef.current.promise = promise;
+      }
+    }, 1500);
+
+    return () => {
+      clearTimeout(sidebarTimer);
+      clearTimeout(prefetchTimer);
+      prefetchController.abort();
+    };
   }, []);
 
   useEffect(() => () => requestRef.current?.abort(), []);
+
+  // Two-stage loader: returns Stage 1 (fast hotspots, ~1-3s or instant from idle prefetch),
+  // then hydrates Stage 2 (14d calendar + Azure tracking + batch hazards + top-10 predictions) in the background.
+  const startProgressiveLoad = useCallback((iso3, controller, update) => {
+    const cache = pakPrefetchRef.current;
+    let fastPromise;
+    if (iso3 === DEFAULT_COUNTRY.iso3 && cache.data && Date.now() - cache.fetchedAt <= PREFETCH_TTL_MS) {
+      fastPromise = Promise.resolve(cache.data);
+    } else if (iso3 === DEFAULT_COUNTRY.iso3 && cache.promise) {
+      fastPromise = cache.promise.then((data) =>
+        data || fetchCountryHotspots(iso3, controller.signal, false, { stage: "fast" }),
+      );
+    } else {
+      fastPromise = fetchCountryHotspots(iso3, controller.signal, false, { stage: "fast" });
+    }
+
+    const stage1Request = fastPromise.then(
+      (fastData) => {
+        if (controller.signal.aborted || !fastData) return null;
+        update({
+          status: "ready",
+          name: fastData.country.name,
+          data: fastData,
+          hydratingModels: Boolean(fastData.modelsPending),
+        });
+
+        // Immediately kick off Stage 2 full hydration in the background.
+        fetchCountryHotspots(iso3, controller.signal, false, { stage: "full" })
+          .then((fullData) => {
+            if (controller.signal.aborted || !fullData) return;
+            update({
+              status: "ready",
+              name: fullData.country.name,
+              data: fullData,
+              hydratingModels: false,
+            });
+            globeRef.current?.updateHotspots(fullData.points, fullData.country);
+
+            // Preserve any fire selected during Stage 1 by matching coordinate proximity against Azure IDs.
+            const prevCoord = selectedCoordRef.current;
+            if (prevCoord) {
+              const allFull = [
+                ...(fullData.tabs?.combined?.fire_events || []),
+                ...(fullData.tabs?.viirs?.fire_events || []),
+              ];
+              const remapped = findMatchingFireEvent(allFull, prevCoord);
+              if (remapped?.fire?.fire_final != null) {
+                setSelectedFireId(remapped.fire.fire_final);
+              }
+            }
+          })
+          .catch((err) => {
+            if (!controller.signal.aborted) {
+              console.warn("Stage 2 model hydration failed (keeping Stage 1 hotspots):", err);
+              update({ hydratingModels: false });
+            }
+          });
+
+        return fastData;
+      },
+      () => {
+        if (!controller.signal.aborted) update({ status: "error", hydratingModels: false });
+        return null;
+      },
+    );
+
+    return stage1Request;
+  }, []);
 
   const viewHotspots = useCallback(async () => {
     setPhase("locating");
@@ -176,7 +287,15 @@ function Hero() {
 
     setViewMode("2d");
     setSidebarOpen(true);
-    setCountry({ status: "loading", iso3: target.iso3, name: target.name, located: Boolean(detected) });
+    setInspectedStackIds([]);
+    selectedCoordRef.current = null;
+    setCountry({
+      status: "loading",
+      iso3: target.iso3,
+      name: target.name,
+      located: Boolean(detected),
+      hydratingModels: false,
+    });
     setPhase("flying");
 
     const controller = new AbortController();
@@ -185,16 +304,7 @@ function Hero() {
       setCountry((current) =>
         !controller.signal.aborted && current?.iso3 === target.iso3 ? { ...current, ...change } : current,
       );
-    const request = fetchCountryHotspots(target.iso3, controller.signal).then(
-      (data) => {
-        if (!controller.signal.aborted) update({ status: "ready", name: data.country.name, data });
-        return data;
-      },
-      () => {
-        if (!controller.signal.aborted) update({ status: "error" });
-        return null;
-      },
-    );
+    const request = startProgressiveLoad(target.iso3, controller, update);
 
     const bounds = fetchCountryBounds(target.iso3, controller.signal).catch((error) => {
       if (!controller.signal.aborted) console.error("Country bounds request failed:", error);
@@ -216,11 +326,13 @@ function Hero() {
       return;
     }
     setPhase("country");
-  }, []);
+  }, [startProgressiveLoad]);
 
   const backToOrbit = useCallback(async () => {
     setPhase("returning");
     setSelectedFireId(null);
+    selectedCoordRef.current = null;
+    setInspectedStackIds([]);
     setHoveredHit(null);
     setFilterWindow(null);
     setSelectedDay(null);
@@ -242,13 +354,15 @@ function Hero() {
   // Fresh detections arrive every few hours; re-check every 30 minutes while a country is open.
   const applyRefresh = useCallback((data) => {
     setSelectedFireId(null);
+    selectedCoordRef.current = null;
+    setInspectedStackIds([]);
     setHoveredHit(null);
     setFilterWindow(null);
     setSelectedDay(null);
     setFireListScope("recent");
     setCountry((current) =>
       current?.iso3 === data.country.iso3
-        ? { ...current, status: "ready", name: data.country.name, data }
+        ? { ...current, status: "ready", name: data.country.name, data, hydratingModels: false }
         : current,
     );
     globeRef.current?.updateHotspots(data.points, data.country);
@@ -304,6 +418,15 @@ function Hero() {
     [activeTabData],
   );
 
+  const generatedAt = activeTabData?.stats?.generatedAt || "";
+  const cachePrefix = `${country?.iso3 || ""}:${generatedAt}:${activeTab}:`;
+
+  const inspectedRankMap = useMemo(() => {
+    const map = new Map();
+    inspectedStackIds.forEach((id, idx) => map.set(String(id), idx));
+    return map;
+  }, [inspectedStackIds]);
+
   const sortedEvents = useMemo(() => {
     const recentList = activeTabData?.fire_events || [];
     const pastList = activeTabData?.past_fire_events || [];
@@ -326,21 +449,47 @@ function Hero() {
           : recentList.filter((ev) => eventMatchesFilter(ev, { tierFilter }));
     }
 
-    return [...list].sort((a, b) => {
-      if (fireListScope === "past") {
+    // Hydrate each event with any on-demand stacked prediction/hazard so the sidebar list acts as the Prediction Stack.
+    const hydrated = list.map((ev) => {
+      const idStr = String(ev.fire?.fire_final ?? "");
+      const cached = onDemandCache[`${cachePrefix}${idStr}`];
+      const mergedHazard = ev.hazard || cached?.hazard || null;
+      const mergedPrediction = ev.prediction || cached?.prediction || null;
+      const isInspected = inspectedRankMap.has(idStr) && Boolean(cached?.prediction);
+      const isAutoTop10 = Boolean(ev.prediction);
+      const stackRole = isInspected ? "inspected" : isAutoTop10 ? "top10" : null;
+      if (!cached && !stackRole) return ev;
+      return {
+        ...ev,
+        hazard: mergedHazard,
+        prediction: mergedPrediction,
+        _stackRole: stackRole,
+      };
+    });
+
+    // Stack order: (1) Inspected clicked fires (most recently added on top),
+    // (2) Auto-predicted Top 10 Most Hazardous fires, (3) Remaining hazard-scored fires.
+    return hydrated.sort((a, b) => {
+      const idA = String(a.fire?.fire_final ?? "");
+      const idB = String(b.fire?.fire_final ?? "");
+      const tierRank = (ev) => (ev._stackRole === "inspected" ? 2 : ev._stackRole === "top10" ? 1 : 0);
+      const rA = tierRank(a);
+      const rB = tierRank(b);
+      if (rB !== rA) return rB - rA;
+      if (rA === 2) {
+        return (inspectedRankMap.get(idA) ?? 999) - (inspectedRankMap.get(idB) ?? 999);
+      }
+      if (fireListScope === "past" && rA === 0) {
         const multiA = a.hindcast?.isMultiPass ? 1 : 0;
         const multiB = b.hindcast?.isMultiPass ? 1 : 0;
         if (multiB !== multiA) return multiB - multiA;
       }
-      const expA = a.prediction?.prediction_status === "expansion_likely" ? 1 : 0;
-      const expB = b.prediction?.prediction_status === "expansion_likely" ? 1 : 0;
-      if (expB !== expA) return expB - expA;
       const hazA = a.hazard?.hazard_score ?? -1;
       const hazB = b.hazard?.hazard_score ?? -1;
       if (hazB !== hazA) return hazB - hazA;
       return Number(b.fire?.frp_sum || 0) - Number(a.fire?.frp_sum || 0);
     });
-  }, [activeTabData, filterWindow, fireListScope]);
+  }, [activeTabData, filterWindow, fireListScope, onDemandCache, cachePrefix, inspectedRankMap]);
 
   const selectedRawEvent = useMemo(() => {
     if (selectedFireId === null || selectedFireId === undefined) return null;
@@ -349,11 +498,58 @@ function Hero() {
     );
   }, [allTabEvents, selectedFireId]);
 
-  const generatedAt = activeTabData?.stats?.generatedAt || "";
   const selectedCacheKey = selectedRawEvent?.fire
-    ? `${country?.iso3 || ""}:${generatedAt}:${activeTab}:${selectedRawEvent.fire.fire_final}`
+    ? `${cachePrefix}${selectedRawEvent.fire.fire_final}`
     : null;
   const onDemandEntry = selectedCacheKey ? onDemandCache[selectedCacheKey] : undefined;
+
+  // Dynamic model summary reflecting Top-10 auto predictions + user-inspected Prediction Stack items.
+  const enrichedActiveTabData = useMemo(() => {
+    if (!activeTabData) return null;
+    if (!activeTabData.modelSummary) return activeTabData;
+    const stackedPredictions = [];
+    const seenIds = new Set();
+    for (const ev of sortedEvents) {
+      if (!ev.prediction) continue;
+      const idStr = String(ev.fire?.fire_final ?? "");
+      if (seenIds.has(idStr)) continue;
+      seenIds.add(idStr);
+      stackedPredictions.push(ev.prediction);
+    }
+    if (!stackedPredictions.length) return activeTabData;
+    let expandingCount = 0;
+    let persistSum = 0;
+    let persistCount = 0;
+    let maxPersist = 0;
+    let totalAddArea = 0;
+    for (const p of stackedPredictions) {
+      if (p.prediction_status === "expansion_likely") expandingCount++;
+      if (typeof p.persistence_probability === "number") {
+        persistSum += p.persistence_probability;
+        persistCount++;
+        if (p.persistence_probability > maxPersist) maxPersist = p.persistence_probability;
+      }
+      if (typeof p.predicted_additional_area_km2 === "number") {
+        totalAddArea += p.predicted_additional_area_km2;
+      }
+    }
+    return {
+      ...activeTabData,
+      modelSummary: {
+        ...activeTabData.modelSummary,
+        predictedCount: stackedPredictions.length,
+        expandingCount,
+        avgPersistenceProb: persistCount ? Number((persistSum / persistCount).toFixed(4)) : 0,
+        maxPersistenceProb: Number(maxPersist.toFixed(4)),
+        totalProjectedAddAreaKm2: Number(totalAddArea.toFixed(3)),
+      },
+    };
+  }, [activeTabData, sortedEvents]);
+
+  const inspectedStackCount = useMemo(
+    () => sortedEvents.filter((e) => e._stackRole === "inspected").length,
+    [sortedEvents],
+  );
 
   const selectedPredictionFeatures = useMemo(() => {
     if (!selectedRawEvent?.fire) return [];
@@ -414,6 +610,7 @@ function Hero() {
 
   const needsModelFetch = Boolean(
     country?.status === "ready" &&
+    !country?.hydratingModels &&
     targetModelEvent?.fire &&
     selectedRawEvent?.fire &&
     hasViirsSupport &&
@@ -428,12 +625,14 @@ function Hero() {
       return;
     }
 
+    const clickedIdStr = String(selectedRawEvent.fire.fire_final);
     const controller = new AbortController();
     fetch("/api/fire-models", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
+        country: country?.iso3,
         fire_event: {
           fire: targetModelEvent.fire,
           detections: targetModelEvent.detections,
@@ -459,6 +658,12 @@ function Hero() {
             fetched: true,
           },
         }));
+        if (data?.prediction) {
+          setInspectedStackIds((prev) => [
+            clickedIdStr,
+            ...prev.filter((id) => String(id) !== clickedIdStr),
+          ]);
+        }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
@@ -477,6 +682,7 @@ function Hero() {
     return () => controller.abort();
   }, [
     needsModelFetch,
+    country?.iso3,
     targetModelEvent,
     selectedRawEvent,
     selectedCacheKey,
@@ -499,22 +705,50 @@ function Hero() {
 
     const rawPred = activeTabData.predictionsGeoJson || null;
     const rawPastPred = activeTabData.pastPredictionsGeoJson || null;
-    if (!rawPred && !rawPastPred) {
-      return { trackedGeoJson, predictionsGeoJson: null };
-    }
     const combinedPredFeatures =
       filterWindow?.isHistorical || fireListScope === "past"
         ? [...(rawPred?.features || []), ...(rawPastPred?.features || [])]
         : rawPred?.features || [];
-    const filteredPredFeatures = combinedPredFeatures.filter((f) =>
-      visibleIds.has(String(f?.properties?.event_id)),
-    );
+
+    // Include spread footprints for every fire pushed into the user's Prediction Stack.
+    const stackedFeatures = [];
+    const stackedEventIds = new Set();
+    for (const idStr of inspectedStackIds) {
+      if (!visibleIds.has(String(idStr))) continue;
+      const entry = onDemandCache[`${cachePrefix}${idStr}`];
+      const feats = entry?.predictionGeoJson?.features;
+      if (Array.isArray(feats) && feats.length) {
+        stackedEventIds.add(String(idStr));
+        for (const f of feats) stackedFeatures.push(f);
+      }
+    }
+
+    const filteredPredFeatures = [
+      ...combinedPredFeatures.filter(
+        (f) =>
+          visibleIds.has(String(f?.properties?.event_id)) &&
+          !stackedEventIds.has(String(f?.properties?.event_id)),
+      ),
+      ...stackedFeatures,
+    ];
+
+    if (!filteredPredFeatures.length && !rawPred && !rawPastPred) {
+      return { trackedGeoJson, predictionsGeoJson: null };
+    }
     const predictionsGeoJson = rawPred
       ? { ...rawPred, features: filteredPredFeatures }
       : { type: "FeatureCollection", features: filteredPredFeatures };
 
     return { trackedGeoJson, predictionsGeoJson };
-  }, [activeTabData, sortedEvents, filterWindow?.isHistorical, fireListScope]);
+  }, [
+    activeTabData,
+    sortedEvents,
+    filterWindow?.isHistorical,
+    fireListScope,
+    inspectedStackIds,
+    onDemandCache,
+    cachePrefix,
+  ]);
 
   useEffect(() => {
     if (country?.status !== "ready" || !activeTabData) return;
@@ -540,6 +774,7 @@ function Hero() {
     (input) => {
       if (input === null || input === undefined) {
         setSelectedFireId(null);
+        selectedCoordRef.current = null;
         return;
       }
       const events = sortedEvents.length ? sortedEvents : allTabEvents;
@@ -549,6 +784,7 @@ function Hero() {
       }
       if (matched?.fire) {
         setSelectedFireId(matched.fire.fire_final);
+        selectedCoordRef.current = { lng: matched.fire.lon, lat: matched.fire.lat };
         setHoveredHit(null);
         globeRef.current?.focusFire({
           lng: matched.fire.lon,
@@ -566,6 +802,7 @@ function Hero() {
         Number.isFinite(input.lng) &&
         Number.isFinite(input.lat)
       ) {
+        selectedCoordRef.current = { lng: input.lng, lat: input.lat };
         globeRef.current?.focusFire({ lng: input.lng, lat: input.lat, areaKm2: 0.5 });
       }
     },
@@ -574,6 +811,7 @@ function Hero() {
 
   const handleClearFire = useCallback(() => {
     setSelectedFireId(null);
+    selectedCoordRef.current = null;
     setHoveredHit(null);
     globeRef.current?.resetCountryView(country?.data?.country?.bbox);
   }, [country?.data?.country?.bbox]);
@@ -581,6 +819,8 @@ function Hero() {
   const handleSelectTab = useCallback((tabId) => {
     setActiveTab(tabId);
     setSelectedFireId(null);
+    selectedCoordRef.current = null;
+    setInspectedStackIds([]);
     setHoveredHit(null);
     setFilterWindow(null);
     setSelectedDay(null);
@@ -592,13 +832,21 @@ function Hero() {
       if (country?.iso3 === target.iso3) return;
 
       setSelectedFireId(null);
+      selectedCoordRef.current = null;
+      setInspectedStackIds([]);
       setHoveredHit(null);
       setFilterWindow(null);
       setSelectedDay(null);
       setFireListScope("recent");
       requestRef.current?.abort();
       setPhase("flying");
-      setCountry({ status: "loading", iso3: target.iso3, name: target.name || target.iso3, located: false });
+      setCountry({
+        status: "loading",
+        iso3: target.iso3,
+        name: target.name || target.iso3,
+        located: false,
+        hydratingModels: false,
+      });
 
       const controller = new AbortController();
       requestRef.current = controller;
@@ -607,16 +855,7 @@ function Hero() {
           !controller.signal.aborted && current?.iso3 === target.iso3 ? { ...current, ...change } : current,
         );
 
-      const request = fetchCountryHotspots(target.iso3, controller.signal).then(
-        (data) => {
-          if (!controller.signal.aborted) update({ status: "ready", name: data.country.name, data });
-          return data;
-        },
-        () => {
-          if (!controller.signal.aborted) update({ status: "error" });
-          return null;
-        },
-      );
+      const request = startProgressiveLoad(target.iso3, controller, update);
 
       const bounds = fetchCountryBounds(target.iso3, controller.signal).catch((error) => {
         if (!controller.signal.aborted) console.error("Country bounds request failed:", error);
@@ -645,7 +884,7 @@ function Hero() {
       }
       setPhase("country");
     },
-    [country?.iso3],
+    [country?.iso3, startProgressiveLoad],
   );
 
   const handleQueryDate = useCallback(
@@ -655,9 +894,12 @@ function Hero() {
         const data = await fetchCountryHotspots(country.iso3, null, false, options);
         if (data) {
           setSelectedFireId(null);
+          selectedCoordRef.current = null;
+          setInspectedStackIds([]);
           setHoveredHit(null);
-          setCountry((current) => ({ ...current, status: "ready", data }));
-          globeRef.current?.updateHotspots(data.points14d || data.points, data.country);
+          setCountry((current) => ({ ...current, status: "ready", data, hydratingModels: false }));
+          const pts = data.tabs?.combined?.points14d || data.points14d || data.points;
+          globeRef.current?.updateHotspots(pts, data.country);
         }
         return data;
       } catch (err) {
@@ -725,7 +967,7 @@ function Hero() {
             country={country}
             activeTab={activeTab}
             onSelectTab={handleSelectTab}
-            activeTabData={activeTabData}
+            activeTabData={enrichedActiveTabData}
             sortedEvents={sortedEvents}
             fireListScope={fireListScope}
             onChangeFireListScope={setFireListScope}
@@ -733,6 +975,9 @@ function Hero() {
             onSelectDay={handleSelectDay}
             isHistoricalWindow={Boolean(filterWindow?.isHistorical)}
             onDemandCache={onDemandCache}
+            hydratingModels={Boolean(country?.hydratingModels)}
+            scoringFireId={needsModelFetch ? selectedFireId : null}
+            inspectedStackCount={inspectedStackCount}
             onBack={backToOrbit}
             viewMode={viewMode}
             switching={switching}

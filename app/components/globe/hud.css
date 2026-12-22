@@ -2905,3 +2905,89 @@
     overflow-y: auto;
   }
 }
+
+/* Stage 2 background hydration indicator & sidebar Prediction Stack styles */
+.hydrating-pill {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px solid rgb(255 152 96 / 28%);
+  background: rgb(255 106 50 / 10%);
+  border-radius: 2px;
+  color: #ffd3b6;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 7.5px;
+  letter-spacing: 0.05em;
+}
+
+.hydrating-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ff6a32;
+  box-shadow: 0 0 8px rgb(255 106 50 / 90%);
+  animation: hydratingPulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes hydratingPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+.stack-divider {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 4px;
+  padding: 4px 6px;
+  border-top: 1px dashed rgb(231 215 194 / 18%);
+  border-bottom: 1px dashed rgb(231 215 194 / 10%);
+  background: rgb(18 15 13 / 70%);
+  color: #9e9387;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 6.5px;
+  letter-spacing: 0.08em;
+}
+
+.stack-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 6.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  vertical-align: middle;
+}
+
+.stack-badge-top10 {
+  background: rgb(255 106 50 / 18%);
+  border: 1px solid rgb(255 129 80 / 35%);
+  color: #ffb088;
+}
+
+.stack-badge-inspected {
+  background: rgb(16 185 129 / 18%);
+  border: 1px solid rgb(52 211 153 / 42%);
+  color: #6ee7b7;
+}
+
+.stack-item-promoted {
+  border-left: 2px solid #34d399;
+}
+
+.pred-scoring {
+  background: rgb(251 191 36 / 14%);
+  border-color: rgb(251 191 36 / 40%);
+  color: #fde68a;
+}
+
+.pred-unscored {
+  background: rgb(231 215 194 / 6%);
+  border-color: rgb(231 215 194 / 16%);
+  color: #a99f93;
+}

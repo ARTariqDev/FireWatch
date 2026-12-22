@@ -122,6 +122,9 @@ function CountrySidebar({
   onSelectDay,
   isHistoricalWindow = false,
   onDemandCache = {},
+  hydratingModels = false,
+  scoringFireId = null,
+  inspectedStackCount = 0,
   onBack,
   viewMode,
   switching,
@@ -335,6 +338,9 @@ function CountrySidebar({
               onSelectDay={onSelectDay}
               isHistoricalWindow={isHistoricalWindow}
               onDemandCache={onDemandCache}
+              hydratingModels={hydratingModels}
+              scoringFireId={scoringFireId}
+              inspectedStackCount={inspectedStackCount}
               selectedFireId={selectedFireId}
               onSelectFire={onSelectFire}
               onFocusFire={onFocusFire}

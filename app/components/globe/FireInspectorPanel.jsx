@@ -65,6 +65,9 @@ export default function FireInspectorPanel({
   onSelectDay,
   isHistoricalWindow = false,
   onDemandCache = {},
+  hydratingModels = false,
+  scoringFireId = null,
+  inspectedStackCount = 0,
   selectedFireId,
   onSelectFire,
   onFocusFire,
@@ -149,6 +152,12 @@ export default function FireInspectorPanel({
             {metadata.n_fires_14d ?? fireEvents.length} tracked (14d) · {fireEvents.length} recent (≤12h)
           </span>
         </div>
+        {hydratingModels && (
+          <div className="hydrating-pill" role="status" aria-live="polite">
+            <span className="hydrating-dot" aria-hidden="true" />
+            <span>Live hotspots ready · Scoring all hazards &amp; top-10 spread forecasts…</span>
+          </div>
+        )}
         {iso3 !== "PAK" && activeTab === "viirs" && (
           <p className="tracker-region-warning">
             Note: Models &amp; hazard cutoffs are tailored specifically for Pakistan (2019–2025).
@@ -198,7 +207,11 @@ export default function FireInspectorPanel({
               <span className="model-kpi-value">
                 +{num(modelSummary.totalProjectedAddAreaKm2, 2)} km²
               </span>
-              <span className="model-kpi-sub">{modelSummary.predictedCount} fires scored</span>
+              <span className="model-kpi-sub">
+                {inspectedStackCount > 0
+                  ? `${modelSummary.autoPredictedCount ?? Math.max(0, modelSummary.predictedCount - inspectedStackCount)} top + ${inspectedStackCount} stacked`
+                  : `${modelSummary.predictedCount} top fires scored`}
+              </span>
             </div>
           </div>
 
@@ -353,10 +366,16 @@ export default function FireInspectorPanel({
             {isHistoricalWindow
               ? "MATCHED FIRES IN WINDOW"
               : fireListScope === "past"
-                ? "PAST TRACKED FIRES (ACTUAL VS PREDICTED)"
-                : "RECENT TRACKED FIRES (≤12H)"}
+                ? "PAST FIRES (CLICK TO PREDICT & STACK)"
+                : activeTab === "modis"
+                  ? "RECENT TRACKED FIRES (≤12H)"
+                  : "PREDICTION STACK & HAZARD LIST"}
           </span>
-          <span className="model-count-tag">{sortedEvents.length} EVENTS</span>
+          <span className="model-count-tag">
+            {activeTab !== "modis" && fireListScope !== "past"
+              ? `${sortedEvents.filter((e) => Boolean(e.prediction)).length} STACKED · ${sortedEvents.length} TOTAL`
+              : `${sortedEvents.length} EVENTS`}
+          </span>
         </div>
 
         {sortedEvents.length === 0 ? (
@@ -366,65 +385,99 @@ export default function FireInspectorPanel({
               : "No tracked fires match the current filter in this feed."}
           </p>
         ) : (
-          <ul className="tracked-fire-list" role="listbox" aria-label="Tracked fires">
-            {sortedEvents.slice(0, 60).map((event) => {
-              const fire = event.fire;
-              const isSelected = String(fire.fire_final) === String(activeFireId);
-              const haz = event.hazard;
-              const pred = event.prediction;
-              const hc = event.hindcast;
-              return (
-                <li key={fire.fire_final}>
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`tracked-fire-item ${isSelected ? "is-selected" : ""}`}
-                    onClick={() => handleSelectAndFocus(event)}
-                  >
-                    <div className="tracked-fire-top">
-                      <span className="tracked-fire-id">FIRE #{fire.fire_final}</span>
-                      <span className="tracked-fire-loc">
-                        {fire.province && fire.province !== "outside_pakistan"
-                          ? fire.province
-                          : `${num(fire.lat, 2)}°, ${num(fire.lon, 2)}°`}{" "}
-                        · {String(fire.fire_type || "other").replace("_", "/")}
-                      </span>
-                      {haz && (
-                        <span className={`hazard-pill ${getRatingClass(haz.hazard_rating)}`}>
-                          {haz.hazard_rating} ({haz.hazard_score})
+          <ul className="tracked-fire-list" role="listbox" aria-label="Prediction stack and tracked fires">
+            {(() => {
+              const visibleSlice = sortedEvents.slice(0, 80);
+              const hasStacked = visibleSlice.some((e) => Boolean(e.prediction) || e._stackRole);
+              const firstUnstackedIdx = hasStacked
+                ? visibleSlice.findIndex((e) => !e.prediction && !e._stackRole)
+                : -1;
+              return visibleSlice.map((event, idx) => {
+                const fire = event.fire;
+                const isSelected = String(fire.fire_final) === String(activeFireId);
+                const isScoring =
+                  scoringFireId !== null &&
+                  scoringFireId !== undefined &&
+                  String(fire.fire_final) === String(scoringFireId);
+                const haz = event.hazard;
+                const pred = event.prediction;
+                const hc = event.hindcast;
+                const stackRole = event._stackRole || (pred ? "top10" : null);
+                const showDivider = idx === firstUnstackedIdx && firstUnstackedIdx > 0;
+                return (
+                  <li key={fire.fire_final}>
+                    {showDivider && (
+                      <div className="stack-divider" role="separator">
+                        <span>OTHER HAZARD-SCORED FIRES · CLICK TO PREDICT &amp; ADD TO STACK</span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`tracked-fire-item ${isSelected ? "is-selected" : ""} ${
+                        stackRole === "inspected" ? "stack-item-promoted" : ""
+                      }`}
+                      onClick={() => handleSelectAndFocus(event)}
+                    >
+                      <div className="tracked-fire-top">
+                        <span className="tracked-fire-id">
+                          FIRE #{fire.fire_final}
+                          {stackRole === "inspected" && (
+                            <span className="stack-badge stack-badge-inspected">STACKED</span>
+                          )}
+                          {stackRole === "top10" && (
+                            <span className="stack-badge stack-badge-top10">TOP 10</span>
+                          )}
                         </span>
-                      )}
-                    </div>
-                    <div className="tracked-fire-meta">
-                      <span>{num(fire.area_km2, 2)} km²</span>
-                      <span>·</span>
-                      <span>{num(fire.frp_sum, 1)} MW</span>
-                      <span>·</span>
-                      <span>{fire.n_det} det / {fire.n_passes}p</span>
-                      {event.is_past && hc?.isMultiPass && (
-                        <span className="pred-chip pred-actual">
-                          ACTUAL +{num(hc.actualAddAreaKm2, 2)} km²
+                        <span className="tracked-fire-loc">
+                          {fire.province && fire.province !== "outside_pakistan"
+                            ? fire.province
+                            : `${num(fire.lat, 2)}°, ${num(fire.lon, 2)}°`}{" "}
+                          · {String(fire.fire_type || "other").replace("_", "/")}
                         </span>
-                      )}
-                      {pred && (
-                        <span
-                          className={`pred-chip ${
-                            pred.prediction_status === "expansion_likely"
-                              ? "pred-expanding"
-                              : "pred-stable"
-                          }`}
-                        >
-                          {pred.prediction_status === "expansion_likely"
-                            ? "EXPANDING"
-                            : `PERSIST ${pct(pred.persistence_probability)}`}
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
+                        {haz && (
+                          <span className={`hazard-pill ${getRatingClass(haz.hazard_rating)}`}>
+                            {haz.hazard_rating} ({haz.hazard_score})
+                          </span>
+                        )}
+                      </div>
+                      <div className="tracked-fire-meta">
+                        <span>{num(fire.area_km2, 2)} km²</span>
+                        <span>·</span>
+                        <span>{num(fire.frp_sum, 1)} MW</span>
+                        <span>·</span>
+                        <span>{fire.n_det} det / {fire.n_passes}p</span>
+                        {event.is_past && hc?.isMultiPass && (
+                          <span className="pred-chip pred-actual">
+                            ACTUAL +{num(hc.actualAddAreaKm2, 2)} km²
+                          </span>
+                        )}
+                        {isScoring ? (
+                          <span className="pred-chip pred-scoring">SCORING…</span>
+                        ) : pred ? (
+                          <span
+                            className={`pred-chip ${
+                              pred.prediction_status === "expansion_likely"
+                                ? "pred-expanding"
+                                : "pred-stable"
+                            }`}
+                          >
+                            {pred.prediction_status === "expansion_likely"
+                              ? "EXPANDING"
+                              : `PERSIST ${pct(pred.persistence_probability)}`}
+                          </span>
+                        ) : (
+                          activeTab !== "modis" && !hydratingModels && (
+                            <span className="pred-chip pred-unscored">+ PREDICT</span>
+                          )
+                        )}
+                      </div>
+                    </button>
+                  </li>
+                );
+              });
+            })()}
           </ul>
         )}
       </div>
