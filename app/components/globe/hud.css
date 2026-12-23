@@ -998,6 +998,7 @@
 
 .country-picker-input {
   width: 100%;
+  box-sizing: border-box;
   padding: 7px 24px 7px 8px;
   border: 1px solid rgb(231 215 194 / 20%);
   background: #0f0e0c;
